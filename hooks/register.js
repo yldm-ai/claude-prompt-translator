@@ -1,25 +1,27 @@
 // Hook module for the prompt-translator mod. Registered from hooks/hooks.json
 // via "modules": ["./register.js"].
 //
-// A prompt that is not mostly English is translated to English and the
-// translation is passed on as the prompt itself, so the original text never
-// reaches Claude.
+// A prompt that is not English is translated to English and the translation is
+// passed on as the prompt itself, so the original text never reaches Claude.
+// Code, URLs, and file paths are masked before translation and restored after.
 //
-// Backends, in order:
-//   1. Claude itself via $.model.complete (default; uses the user's own Claude
-//      Code credentials or plan, no extra key, no third party).
-//   2. MegaSeek, only when MEGASEEK_API_KEY is in ~/.config/megaseek/env. It is
-//      free, so it saves Claude quota when configured.
-// If MegaSeek is configured but fails, the Claude backend is tried next. The
-// prompt is dropped only when every applicable backend fails, never sent
+// Backends, chosen with PROMPT_TRANSLATOR_BACKEND:
+//   auto      MegaSeek when MEGASEEK_API_KEY is in ~/.config/megaseek/env, then
+//             Claude if that fails; Claude alone when there is no key (default).
+//   claude    Claude only, via $.model.complete (the user's own credentials).
+//   megaseek  MegaSeek only.
+// The prompt is dropped when every applicable backend fails, never sent
 // untranslated.
 
 import {
   API_KEY_NAME,
   API_URL,
+  BACKEND_NAME,
+  CACHE_LIMIT,
   CLAUDE_MAX_TOKENS,
   CLAUDE_MODEL,
   CLAUDE_TIMEOUT_MS,
+  CONFIG_FILE_RELATIVE,
   ENV_FILE_RELATIVE,
   SYSTEM_PROMPT,
   TIMEOUT_MS,
@@ -27,23 +29,47 @@ import {
   buildRequestBody,
   dropReason,
   extractTranslation,
-  parseApiKey,
+  hasProse,
+  maskLiterals,
+  parseBackend,
+  parseEnvValue,
   readModelResult,
+  restoreLiterals,
   shortError,
   shouldTranslate,
 } from './translate.js'
 
-/** Read MEGASEEK_API_KEY from ~/.config/megaseek/env using the mods API. */
-async function loadApiKey($) {
-  const home = await $.env.get('HOME')
-  if (!home) return null
-  let envText
+/** Finished translations by prompt text, for this session only. */
+export const cache = new Map()
+
+function remember(text, translation) {
+  if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value)
+  cache.set(text, translation)
+}
+
+/**
+ * Read one variable from an env file under the home directory. Resolves to
+ * null when the file or the variable is missing or unreadable.
+ */
+async function readEnvFile($, relativePath, name) {
   try {
-    envText = await $.fs.read(home + '/' + ENV_FILE_RELATIVE)
+    const home = await $.env.get('HOME')
+    return home ? parseEnvValue(await $.fs.read(home + '/' + relativePath), name) : null
   } catch {
     return null
   }
-  return parseApiKey(envText)
+}
+
+/** The configured backend: process environment first, then the config file. */
+async function loadBackend($) {
+  let fromEnv
+  try {
+    // The mods API requires the variable's name as a literal here.
+    fromEnv = await $.env.get('PROMPT_TRANSLATOR_BACKEND')
+  } catch {
+    // Not readable: use the file.
+  }
+  return parseBackend(fromEnv || (await readEnvFile($, CONFIG_FILE_RELATIVE, BACKEND_NAME)))
 }
 
 /**
@@ -97,50 +123,64 @@ async function translateWithClaude($, text) {
 }
 
 /**
+ * Translate masked text with the configured backends, in order, and restore
+ * its literals. Resolves to { translation } or { error }.
+ */
+async function translate($, masked, literals) {
+  const backend = await loadBackend($)
+  const errors = []
+  const attempts = []
+
+  if (backend !== 'claude') {
+    const apiKey = await readEnvFile($, ENV_FILE_RELATIVE, API_KEY_NAME)
+    if (apiKey) attempts.push(['MegaSeek', () => translateWithMegaseek($, apiKey, masked)])
+    else if (backend === 'megaseek') errors.push('MegaSeek: no ' + API_KEY_NAME + ' in ~/' + ENV_FILE_RELATIVE)
+  }
+  if (backend !== 'megaseek') attempts.push(['Claude', () => translateWithClaude($, masked)])
+
+  for (const [name, attempt] of attempts) {
+    const result = await attempt()
+    if (result.translation) {
+      const translation = restoreLiterals(result.translation, literals)
+      if (translation !== null) return { translation }
+      errors.push(name + ': translation lost or changed a protected code, URL, or path')
+    } else {
+      errors.push(name + ': ' + result.error)
+    }
+  }
+  return { error: errors.join('; ') }
+}
+
+/**
  * The prompt.submit hook. Rewrites a non-English prompt into English, passes
  * anything else through untouched, and drops the prompt when no backend can
  * translate it.
  */
 export async function handlePrompt($, e, next) {
-  const text = typeof e.text === 'string' ? e.text : ''
+  const text = typeof e.text === 'string' ? e.text.trim() : ''
   // Slash commands (with their arguments) and English/very short prompts pass
   // through unchanged.
   if (e.command || !shouldTranslate(text)) return next(e)
 
-  const trimmed = text.trim()
-  const errors = []
+  const cached = cache.get(text)
+  if (cached !== undefined) return next({ ...e, text: cached })
 
-  let apiKey
+  const { masked, literals } = maskLiterals(text)
+  // Only code, URLs, or paths: they are kept as they are, so nothing is left
+  // to translate.
+  if (!hasProse(masked)) return next(e)
+
+  let result
   try {
-    apiKey = await loadApiKey($)
+    result = await translate($, masked, literals)
   } catch (error) {
-    apiKey = null
-    errors.push('could not read ' + API_KEY_NAME + ': ' + shortError(error))
+    result = { error: shortError(error) }
   }
+  // Nothing of the original is passed on without a complete translation.
+  if (!result.translation) return { drop: dropReason(result.error) }
 
-  if (apiKey) {
-    let result
-    try {
-      result = await translateWithMegaseek($, apiKey, trimmed)
-    } catch (error) {
-      result = { error: shortError(error) }
-    }
-    if (result && result.translation) return next({ ...e, text: result.translation })
-    errors.push('MegaSeek: ' + ((result && result.error) || 'empty translation'))
-  }
-
-  let claudeResult
-  try {
-    claudeResult = await translateWithClaude($, trimmed)
-  } catch (error) {
-    claudeResult = { error: shortError(error) }
-  }
-  if (claudeResult && claudeResult.translation) return next({ ...e, text: claudeResult.translation })
-  errors.push('Claude: ' + ((claudeResult && claudeResult.error) || 'empty translation'))
-
-  // The rewritten prompt replaces the original text; nothing of the original
-  // is passed on. If every backend failed, the prompt is dropped.
-  return { drop: dropReason(errors.join('; ')) }
+  remember(text, result.translation)
+  return next({ ...e, text: result.translation })
 }
 
 export function register(on) {

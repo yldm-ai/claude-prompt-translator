@@ -2,11 +2,13 @@
 // Run with: node --test
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { beforeEach, test } from 'node:test'
 
-import { handlePrompt, register } from '../hooks/register.js'
+import { cache, handlePrompt, register } from '../hooks/register.js'
 import {
+  API_KEY_NAME,
   API_URL,
+  CACHE_LIMIT,
   CLAUDE_MAX_TOKENS,
   CLAUDE_MODEL,
   CLAUDE_TIMEOUT_MS,
@@ -14,14 +16,21 @@ import {
   SYSTEM_PROMPT,
   USER_AGENT,
   extractTranslation,
-  parseApiKey,
+  maskLiterals,
+  parseBackend,
+  parseEnvValue,
   readModelResult,
+  restoreLiterals,
   shouldTranslate,
 } from '../hooks/translate.js'
 
 const HOME = '/home/tester'
 const ENV_PATH = HOME + '/.config/megaseek/env'
+const CONFIG_PATH = HOME + '/.config/prompt-translator/env'
 const KEY = 'test-key-123'
+
+// The cache lives as long as the module, so each test starts with an empty one.
+beforeEach(() => cache.clear())
 
 function apiReply(text) {
   return JSON.stringify({ choices: [{ message: { role: 'assistant', content: text } }] })
@@ -34,12 +43,16 @@ function answered(text) {
 /**
  * Build a fake mods API ($) with canned answers.
  * - envFile: contents of ~/.config/megaseek/env, or null for "no file"
+ * - configFile: contents of ~/.config/prompt-translator/env, or null
+ * - backendEnv: PROMPT_TRANSLATOR_BACKEND in the process environment
  * - fetchImpl: MegaSeek answer; default is a working MegaSeek reply
  * - completeImpl: Claude answer; default is a working Claude reply
  * - claudeText / megaseekText: shorthand for the default answers
  */
 function fakeApi({
   envFile = null,
+  configFile = null,
+  backendEnv,
   fetchImpl,
   completeImpl,
   claudeText = 'Claude translation',
@@ -48,13 +61,14 @@ function fakeApi({
   const calls = { fetch: [], read: [], complete: [] }
   const $ = {
     env: {
-      get: async (name) => (name === 'HOME' ? HOME : undefined),
+      get: async (name) => ({ HOME, PROMPT_TRANSLATOR_BACKEND: backendEnv })[name],
     },
     fs: {
       read: async (path) => {
         calls.read.push(path)
-        if (path !== ENV_PATH || envFile === null) throw new Error('ENOENT')
-        return envFile
+        const content = { [ENV_PATH]: envFile, [CONFIG_PATH]: configFile }[path] ?? null
+        if (content === null) throw new Error('ENOENT')
+        return content
       },
     },
     http: {
@@ -88,7 +102,8 @@ async function run($, event) {
   return { result, nextCalls }
 }
 
-const CHINESE = '請幫我修正 scripts/translate_prompt.py 裡的 bug，順便把 timeout 改成 30 秒'
+// No path or code in it, so the translator receives it as typed.
+const CHINESE = '請幫我修正翻譯腳本裡的 bug，順便把 timeout 改成 30 秒'
 const ENGLISH = 'Please fix the bug in scripts/translate_prompt.py and change the timeout to 30 seconds'
 
 // --- Passthrough -----------------------------------------------------------
@@ -155,8 +170,7 @@ test('without a MegaSeek key, Chinese prompt is rewritten by Claude', async () =
 
   // MegaSeek was not called: no key is configured.
   assert.equal(calls.fetch.length, 0)
-  assert.equal(calls.read.length, 1)
-  assert.equal(calls.read[0], ENV_PATH)
+  assert.deepEqual(calls.read, [CONFIG_PATH, ENV_PATH])
 
   // Claude was called through the mods API with the cheapest alias.
   assert.equal(calls.complete.length, 1)
@@ -408,6 +422,7 @@ test('shouldTranslate cases', () => {
   assert.equal(shouldTranslate('hello world'), false)
   assert.equal(shouldTranslate('/commit'), false)
   assert.equal(shouldTranslate('嗨'), false)
+  assert.equal(shouldTranslate('改這個'), false)
   assert.equal(shouldTranslate(''), false)
   assert.equal(shouldTranslate(undefined), false)
   assert.equal(shouldTranslate('請幫我修正這個 bug'), true)
@@ -415,15 +430,16 @@ test('shouldTranslate cases', () => {
   assert.equal(shouldTranslate('Réécris cette fonction proprement'), true)
 })
 
-test('parseApiKey handles common env file forms', () => {
-  assert.equal(parseApiKey('MEGASEEK_API_KEY=abc\n'), 'abc')
-  assert.equal(parseApiKey('export MEGASEEK_API_KEY="abc"\n'), 'abc')
-  assert.equal(parseApiKey("MEGASEEK_API_KEY='abc'"), 'abc')
-  assert.equal(parseApiKey('# MEGASEEK_API_KEY=no\nA=1\nMEGASEEK_API_KEY=yes\n'), 'yes')
-  assert.equal(parseApiKey('A=1\n'), null)
-  assert.equal(parseApiKey('MEGASEEK_API_KEY=\n'), null)
-  assert.equal(parseApiKey(''), null)
-  assert.equal(parseApiKey(null), null)
+test('parseEnvValue handles common env file forms', () => {
+  const parseKey = (text) => parseEnvValue(text, API_KEY_NAME)
+  assert.equal(parseKey('MEGASEEK_API_KEY=abc\n'), 'abc')
+  assert.equal(parseKey('export MEGASEEK_API_KEY="abc"\n'), 'abc')
+  assert.equal(parseKey("MEGASEEK_API_KEY='abc'"), 'abc')
+  assert.equal(parseKey('# MEGASEEK_API_KEY=no\nA=1\nMEGASEEK_API_KEY=yes\n'), 'yes')
+  assert.equal(parseKey('A=1\n'), null)
+  assert.equal(parseKey('MEGASEEK_API_KEY=\n'), null)
+  assert.equal(parseKey(''), null)
+  assert.equal(parseKey(null), null)
 })
 
 test('readModelResult cases', () => {
@@ -442,4 +458,221 @@ test('extractTranslation cases', () => {
   assert.ok(extractTranslation(apiReply('')).error)
   assert.ok(extractTranslation('{"choices":[]}').error)
   assert.ok(extractTranslation('nope').error)
+})
+
+// --- Detection: any CJK character ------------------------------------------
+
+test('a single CJK character in an English prompt triggers translation', () => {
+  const english = 'Refactor the session handling in the login module and keep the public API stable'
+  assert.equal(shouldTranslate(english), false)
+  for (const cjk of ['改', '々', '𠮷', 'の', 'カ', 'ｶ', '한', 'ㅋ']) {
+    assert.equal(shouldTranslate(english + ' ' + cjk), true, cjk)
+    assert.equal(shouldTranslate(cjk + english), true, cjk)
+  }
+})
+
+test('text without CJK keeps the existing heuristic', () => {
+  assert.equal(shouldTranslate('Rename café_count to cafe_count in the whole project'), false)
+  assert.equal(shouldTranslate('Add an emoji 🎉 to the release notes and keep the rest of the text as it is'), false)
+  assert.equal(shouldTranslate('Исправь эту функцию'), true)
+})
+
+test('an absolute path at the start is not a slash command', () => {
+  assert.equal(shouldTranslate('/home/me/app.js 這個檔案有 bug'), true)
+  assert.equal(shouldTranslate('/home/me/app.js has a bug'), false)
+  assert.equal(shouldTranslate('/plugin:review 請檢查'), false)
+})
+
+// --- Masking ---------------------------------------------------------------
+
+test('maskLiterals protects code, URLs, and paths', () => {
+  const cases = [
+    ['看這段：\n```js\n// 註解\nfoo()\n```\n有錯', ['```js\n// 註解\nfoo()\n```']],
+    ['~~~\n中文\n~~~\n解釋', ['~~~\n中文\n~~~']],
+    ['````md\n```js\nx\n```\n````\n解釋', ['````md\n```js\nx\n```\n````']],
+    ['```\na\n```\n中間\n```\nb\n```', ['```\na\n```', '```\nb\n```']],
+    ['執行`npm test`和``a`b``', ['`npm test`', '``a`b``']],
+    ['看https://example.com/a_(b)?q=1#x的內容', ['https://example.com/a_(b)?q=1#x']],
+    ['見[文件](https://example.com/a)。', ['https://example.com/a']],
+    ['比較/etc/hosts和~/.zshrc', ['/etc/hosts', '~/.zshrc']],
+    ['比較./src/a和../b/c.ts。', ['./src/a', '../b/c.ts']],
+    ['打開~/文檔/報告.md', ['~/文檔/報告.md']],
+    ['修改hooks/register.js:12和package.json', ['hooks/register.js', 'package.json']],
+    ['@src/foo.test.js 解釋', ['@src/foo.test.js']],
+  ]
+  for (const [text, expected] of cases) {
+    const { masked, literals } = maskLiterals(text)
+    assert.deepEqual(literals, expected, text)
+    for (const literal of expected) assert.ok(!masked.includes(literal), text)
+    assert.equal(restoreLiterals(masked, literals), text)
+  }
+})
+
+test('maskLiterals leaves ordinary text alone', () => {
+  for (const text of [
+    '支持紅/黃/藍三種',
+    '版本 3.5 比 v0.3.0 快 5 / 3 倍 and/or',
+    '好的~~~\n幫我看\n~~~ 謝謝',
+    '孤立的`反引號\n\n第二段`結束',
+  ]) {
+    assert.deepEqual(maskLiterals(text), { masked: text, literals: [] })
+  }
+})
+
+test('restoreLiterals is exact and allows reordering', () => {
+  // $& and placeholder-like text inside a literal are not expanded.
+  assert.equal(restoreLiterals('b [[KEEP_1]] a [[KEEP_0]]', ['`$&`', '`[[KEEP_0]]`']), 'b `[[KEEP_0]]` a `$&`')
+  const text = '保留 [[KEEP_0]] 和 KEEP_5 以及 `x`'
+  const { masked, literals } = maskLiterals(text)
+  assert.equal(literals.length, 3)
+  assert.equal(restoreLiterals(masked, literals), text)
+})
+
+test('restoreLiterals rejects missing, repeated, unknown, and mangled placeholders', () => {
+  const literals = ['`a`', '`b`']
+  for (const bad of [
+    'only [[KEEP_0]]',
+    '[[KEEP_0]] [[KEEP_1]] [[KEEP_1]]',
+    '[[KEEP_0]] [[KEEP_0]]',
+    '[[KEEP_0]] [[KEEP_2]]',
+    '[[KEEP_0]] [KEEP_1]',
+    '[[KEEP_0]] [[keep_1]]',
+    '[[KEEP_0]] [[KEEP_1]] keep_1',
+  ]) {
+    assert.equal(restoreLiterals(bad, literals), null, bad)
+  }
+  assert.equal(restoreLiterals('a stray [[KEEP_0]]', []), null)
+})
+
+test('the translator sees placeholders and Claude sees the literals', async () => {
+  const { $, calls } = fakeApi({ claudeText: 'Fix [[KEEP_0]], then run [[KEEP_1]]' })
+  const { nextCalls } = await run($, { text: '修正 src/app.js，然後執行 `npm test`' })
+  assert.equal(calls.complete[0].prompt, '修正 [[KEEP_0]]，然後執行 [[KEEP_1]]')
+  assert.equal(nextCalls[0].text, 'Fix src/app.js, then run `npm test`')
+})
+
+test('a lost placeholder drops the prompt and is not cached', async () => {
+  const { $ } = fakeApi({ claudeText: 'Fix the app file' })
+  const { result, nextCalls } = await run($, { text: '修正 src/app.js 的問題' })
+  assert.equal(nextCalls.length, 0)
+  assert.match(result.drop, /^prompt-translator: translation failed, prompt not sent\. Claude: translation lost/)
+  assert.equal(cache.size, 0)
+})
+
+test('a placeholder lost by MegaSeek falls back to Claude', async () => {
+  const { $, calls } = fakeApi({ envFile: WITH_KEY, megaseekText: 'Fix it', claudeText: 'Fix [[KEEP_0]]' })
+  const { nextCalls } = await run($, { text: '修正 src/app.js' })
+  assert.equal(nextCalls[0].text, 'Fix src/app.js')
+  assert.equal(calls.fetch.length, 1)
+  assert.equal(calls.complete.length, 1)
+})
+
+test('a prompt that is only code passes through without a call', async () => {
+  const { $, calls } = fakeApi()
+  const event = { text: '```js\n// 註解\n```' }
+  const { nextCalls } = await run($, event)
+  assert.equal(nextCalls[0], event)
+  assert.equal(calls.complete.length, 0)
+})
+
+// --- Translation instructions ----------------------------------------------
+
+test('the system prompt covers person, mood, layout, and output', () => {
+  assert.match(SYSTEM_PROMPT, /Never turn "you" into "I"/)
+  assert.match(SYSTEM_PROMPT, /imperative/)
+  assert.match(SYSTEM_PROMPT, /markdown structure and every line break/)
+  assert.match(SYSTEM_PROMPT, /\[\[KEEP_0\]\]/)
+  assert.match(SYSTEM_PROMPT, /Output only the translation/)
+})
+
+// --- Cache -----------------------------------------------------------------
+
+test('an identical prompt is translated once', async () => {
+  const { $, calls } = fakeApi({ claudeText: ENGLISH })
+  await run($, { text: CHINESE, wait: false })
+  const { nextCalls } = await run($, { text: CHINESE, wait: true })
+  assert.deepEqual(nextCalls, [{ text: ENGLISH, wait: true }])
+  assert.equal(calls.complete.length, 1)
+})
+
+test('failures are not cached', async () => {
+  const failing = fakeApi({ completeImpl: async () => ({ isAnswered: false, reason: 'api-error' }) })
+  assert.ok((await run(failing.$, { text: CHINESE })).result.drop)
+  const { nextCalls } = await run(fakeApi({ claudeText: ENGLISH }).$, { text: CHINESE })
+  assert.equal(nextCalls[0].text, ENGLISH)
+})
+
+test('the cache drops its oldest entry at the limit', async () => {
+  const { $ } = fakeApi()
+  for (let i = 0; i <= CACHE_LIMIT; i += 1) await run($, { text: '第幾個提示 ' + i })
+  assert.equal(cache.size, CACHE_LIMIT)
+  assert.ok(!cache.has('第幾個提示 0'))
+  assert.ok(cache.has('第幾個提示 ' + CACHE_LIMIT))
+})
+
+// --- Backend selection -----------------------------------------------------
+
+test('parseBackend falls back to auto', () => {
+  assert.equal(parseBackend('claude'), 'claude')
+  assert.equal(parseBackend(' MegaSeek '), 'megaseek')
+  assert.equal(parseBackend('auto'), 'auto')
+  for (const value of ['gpt', '', null, undefined]) assert.equal(parseBackend(value), 'auto')
+})
+
+test('backend claude ignores a configured MegaSeek key', async () => {
+  const { $, calls } = fakeApi({ envFile: WITH_KEY, backendEnv: 'claude', claudeText: ENGLISH })
+  const { nextCalls } = await run($, { text: CHINESE })
+  assert.equal(nextCalls[0].text, ENGLISH)
+  assert.equal(calls.fetch.length, 0)
+  assert.deepEqual(calls.read, [])
+})
+
+test('backend megaseek never falls back to Claude', async () => {
+  const { $, calls } = fakeApi({
+    envFile: WITH_KEY,
+    backendEnv: 'megaseek',
+    fetchImpl: async () => ({ ok: false, status: 503, text: '' }),
+  })
+  const { result, nextCalls } = await run($, { text: CHINESE })
+  assert.equal(nextCalls.length, 0)
+  assert.match(result.drop, /MegaSeek: HTTP 503$/)
+  assert.equal(calls.complete.length, 0)
+})
+
+test('backend megaseek without a key drops the prompt and says why', async () => {
+  const { $, calls } = fakeApi({ backendEnv: 'megaseek' })
+  const { result, nextCalls } = await run($, { text: CHINESE })
+  assert.equal(nextCalls.length, 0)
+  assert.match(result.drop, /MegaSeek: no MEGASEEK_API_KEY/)
+  assert.equal(calls.complete.length, 0)
+})
+
+test('the config file sets the backend and the environment overrides it', async () => {
+  const configFile = 'export PROMPT_TRANSLATOR_BACKEND="claude"\n'
+  const fromFile = fakeApi({ envFile: WITH_KEY, configFile })
+  await run(fromFile.$, { text: CHINESE })
+  assert.equal(fromFile.calls.fetch.length, 0)
+  assert.equal(fromFile.calls.complete.length, 1)
+
+  cache.clear()
+  const overridden = fakeApi({ envFile: WITH_KEY, configFile, backendEnv: 'megaseek' })
+  await run(overridden.$, { text: CHINESE })
+  assert.equal(overridden.calls.fetch.length, 1)
+  assert.equal(overridden.calls.complete.length, 0)
+})
+
+test('an invalid backend behaves like auto', async () => {
+  const { $, calls } = fakeApi({ envFile: WITH_KEY, backendEnv: 'gpt' })
+  const { nextCalls } = await run($, { text: CHINESE })
+  assert.equal(nextCalls[0].text, 'MegaSeek translation')
+  assert.equal(calls.complete.length, 0)
+})
+
+test('an unreadable environment behaves like auto', async () => {
+  const { $ } = fakeApi({ claudeText: ENGLISH })
+  $.env.get = async () => {
+    throw new Error('refused')
+  }
+  const { nextCalls } = await run($, { text: CHINESE })
+  assert.equal(nextCalls[0].text, ENGLISH)
 })
