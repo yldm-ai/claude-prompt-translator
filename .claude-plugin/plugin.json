@@ -1,0 +1,9 @@
+{
+  "name": "prompt-translator",
+  "version": "0.1.0",
+  "description": "Translates user prompts written in any language to English before Claude Code acts on them, using a UserPromptSubmit hook that injects the translation as additionalContext.",
+  "author": {
+    "name": "yldm-ai"
+  },
+  "license": "MIT"
+}
