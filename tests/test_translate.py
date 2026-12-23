@@ -116,6 +116,7 @@ class TestTranslationInjection(HookTestCase):
         self.assertEqual(req.get_method(), "POST")
         self.assertEqual(req.get_header("Authorization"), "Bearer test-key")
         self.assertEqual(req.get_header("Content-type"), "application/json")
+        self.assertTrue(req.get_header("User-agent").startswith("Mozilla/5.0"))
         self.assertEqual(urlopen.call_args[1]["timeout"], 30)
 
         body = json.loads(req.data.decode("utf-8"))

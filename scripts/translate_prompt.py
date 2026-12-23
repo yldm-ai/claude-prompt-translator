@@ -19,6 +19,8 @@ import urllib.request
 API_URL = "https://api.megaseek.dev/v1/chat/completions"
 MODEL = "deepseek-v4.1-flash"
 TIMEOUT = 30
+# The API sits behind Cloudflare, which rejects non-browser User-Agents (403).
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 ENV_FILE = os.path.join("~", ".config", "megaseek", "env")
 
 SYSTEM_PROMPT = (
@@ -109,6 +111,7 @@ def translate(text, api_key):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + api_key,
+            "User-Agent": USER_AGENT,
         },
         method="POST",
     )
