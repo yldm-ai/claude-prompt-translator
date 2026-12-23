@@ -1,9 +1,10 @@
 {
   "name": "prompt-translator",
-  "version": "0.2.0",
-  "description": "A Claude Code mod that translates non-English prompts to English before Claude sees them: the prompt is rewritten to English and the original never reaches Claude. Fails closed when translation is unavailable.",
+  "version": "0.3.0",
+  "description": "A Claude Code mod that translates non-English prompts to English before Claude sees them: the prompt is rewritten to English and the original never reaches Claude. Translates with Claude itself by default, or with MegaSeek when a key is configured. Fails closed when translation is unavailable.",
   "author": {
     "name": "yldm-ai"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "keywords": ["translation", "i18n", "prompt", "mod", "hooks"]
 }

@@ -1,0 +1,14 @@
+{
+  "name": "claude-prompt-translator",
+  "description": "Translate non-English prompts to English before Claude sees them",
+  "owner": {
+    "name": "yldm-ai"
+  },
+  "plugins": [
+    {
+      "name": "prompt-translator",
+      "source": "./",
+      "description": "A mod that rewrites non-English prompts to English before Claude sees them. Translates with Claude by default; optionally uses MegaSeek when a key is configured."
+    }
+  ]
+}

@@ -1,6 +1,15 @@
 // Pure logic for the prompt-translator mod: no mods API calls live here, so
 // this file can be unit tested with plain node --test.
 
+// Default backend: the Claude model through the mods API. Uses the session's
+// own credentials, so no extra key or third party is needed.
+// "haiku" is the small, fast alias the mods API documents for small jobs.
+export const CLAUDE_MODEL = 'haiku'
+export const CLAUDE_TIMEOUT_MS = 30000
+// Generous cap: translation output is usually close to the input length.
+export const CLAUDE_MAX_TOKENS = 8192
+
+// Optional backend: MegaSeek, used only when MEGASEEK_API_KEY is configured.
 export const API_URL = 'https://api.megaseek.dev/v1/chat/completions'
 export const MODEL = 'deepseek-v4.1-flash'
 export const TIMEOUT_MS = 30000
@@ -82,8 +91,8 @@ export function buildRequestBody(text) {
 }
 
 /**
- * Pull the translated text out of the API's response body.
- * Returns the trimmed translation, or { error } describing why there is none.
+ * Pull the translated text out of the MegaSeek API's response body.
+ * Returns { translation }, or { error } describing why there is none.
  */
 export function extractTranslation(responseText) {
   let data
@@ -96,6 +105,25 @@ export function extractTranslation(responseText) {
   if (typeof content !== 'string') return { error: 'no translation in API response' }
   const translation = content.trim()
   if (!translation) return { error: 'empty translation' }
+  return { translation }
+}
+
+/**
+ * Turn a $.model.complete result into { translation } or { error }.
+ * The call resolves with isAnswered: false (not a rejection) when the model
+ * did not answer, so the reason goes into the error text.
+ */
+export function readModelResult(result) {
+  if (!result || typeof result !== 'object') return { error: 'no result from model' }
+  if (!result.isAnswered) {
+    const reason = result.reason || 'unknown'
+    const extra = []
+    if (result.status != null) extra.push('HTTP ' + result.status)
+    if (result.error) extra.push(String(result.error))
+    return { error: 'model did not answer: ' + reason + (extra.length ? ' (' + extra.join(', ') + ')' : '') }
+  }
+  const translation = typeof result.text === 'string' ? result.text.trim() : ''
+  if (!translation) return { error: 'empty translation from model' }
   return { translation }
 }
 
