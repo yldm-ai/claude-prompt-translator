@@ -1,7 +1,7 @@
 {
   "name": "prompt-translator",
-  "version": "0.1.0",
-  "description": "Translates user prompts written in any language to English before Claude Code acts on them, using a UserPromptSubmit hook that injects the translation as additionalContext.",
+  "version": "0.2.0",
+  "description": "A Claude Code mod that translates non-English prompts to English before Claude sees them: the prompt is rewritten to English and the original never reaches Claude. Fails closed when translation is unavailable.",
   "author": {
     "name": "yldm-ai"
   },

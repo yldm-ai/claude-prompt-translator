@@ -1,16 +1,4 @@
 {
-  "description": "Translate non-English user prompts to English before Claude acts on them",
-  "hooks": {
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/translate_prompt.py\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ]
-  }
+  "description": "The prompt-translator hooks module",
+  "modules": ["./register.js"]
 }
