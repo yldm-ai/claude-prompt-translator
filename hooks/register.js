@@ -9,7 +9,8 @@
 //   auto      MegaSeek when MEGASEEK_API_KEY is in ~/.config/megaseek/env, then
 //             Claude if that fails; Claude alone when there is no key (default).
 //   claude    Claude only, via $.model.complete (the user's own credentials).
-//   megaseek  MegaSeek only.
+//   megaseek  MegaSeek only; Claude when there is no key.
+// No key is ever required: without one, Claude translates.
 // The prompt is dropped when every applicable backend fails, never sent
 // untranslated.
 
@@ -134,9 +135,9 @@ async function translate($, masked, literals) {
   if (backend !== 'claude') {
     const apiKey = await readEnvFile($, ENV_FILE_RELATIVE, API_KEY_NAME)
     if (apiKey) attempts.push(['MegaSeek', () => translateWithMegaseek($, apiKey, masked)])
-    else if (backend === 'megaseek') errors.push('MegaSeek: no ' + API_KEY_NAME + ' in ~/' + ENV_FILE_RELATIVE)
   }
-  if (backend !== 'megaseek') attempts.push(['Claude', () => translateWithClaude($, masked)])
+  // A missing key is never an error: with nothing else to try, use Claude.
+  if (backend !== 'megaseek' || attempts.length === 0) attempts.push(['Claude', () => translateWithClaude($, masked)])
 
   for (const [name, attempt] of attempts) {
     const result = await attempt()

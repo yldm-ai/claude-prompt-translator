@@ -5,6 +5,9 @@ a hooks module) that translates non-English prompts into English **before
 Claude sees them**. The prompt Claude receives is the English translation; the
 original non-English text is never sent to Claude.
 
+**No API key needed.** Translation uses Claude itself, through your existing
+Claude Code session. Install it and it works, with zero configuration.
+
 English prompts pass through untouched.
 
 ## What it does
@@ -21,39 +24,14 @@ English prompts pass through untouched.
   characters) pass through unchanged with no translation call.
 - Submitting the same prompt again in a session reuses its translation.
 
-## Translation backends
+## Translation backend
 
-1. **Claude itself (default).** The hook calls `$.model.complete` with the
-   small, fast `haiku` model, using your session's own Claude Code credentials
-   or plan. No extra key and no third-party service are needed.
-2. **MegaSeek (optional).** Only used when `MEGASEEK_API_KEY` is in
-   `~/.config/megaseek/env`. It is free, so it saves Claude quota. The hook
-   calls `deepseek-v4.1-flash` on the MegaSeek API.
+Claude itself. The hook calls `$.model.complete` with the small, fast `haiku`
+model, using your session's own Claude Code credentials or plan. There is
+nothing to configure.
 
-By default, when MegaSeek is configured but fails, Claude is tried next. The
-prompt is dropped only when every applicable backend fails.
-
-### Choosing a backend
-
-Set `PROMPT_TRANSLATOR_BACKEND` to one of:
-
-| Value | Behavior |
-| --- | --- |
-| `auto` (default) | MegaSeek when a key is configured, then Claude if it fails; Claude alone without a key. |
-| `claude` | Claude only. A configured MegaSeek key is ignored, so prompts are not sent to MegaSeek. |
-| `megaseek` | MegaSeek only. The prompt is dropped if it fails or no key is configured. |
-
-Set it in the environment Claude Code starts with, or in
-`~/.config/prompt-translator/env`:
-
-```bash
-# ~/.config/prompt-translator/env
-PROMPT_TRANSLATOR_BACKEND=claude
-```
-
-The environment variable wins over the file. An invalid value means `auto`.
-The setting is read each time a prompt is translated, so an edit to the file
-applies without a restart.
+Optional: if you already keep a MegaSeek key in `~/.config/megaseek/env`, that third-party API is tried first, with Claude as the fallback.
+Set `PROMPT_TRANSLATOR_BACKEND=claude` (environment or `~/.config/prompt-translator/env`) to always use Claude only.
 
 ## What is kept exactly
 
@@ -69,8 +47,7 @@ Text inside them is not translated, including non-English comments in a code
 block. A prompt that contains nothing else passes through unchanged.
 
 If a translation is missing a placeholder, or repeats or changes one, it is
-treated as a failed translation: the next backend is tried, and the prompt is
-dropped if there is none.
+treated as a failed translation, and the prompt is dropped.
 
 Chinese and Japanese put no spaces around a path, so a URL or a file name ends
 at the first CJK character (`看/etc/hosts的內容` keeps `/etc/hosts`). Whole CJK
@@ -81,17 +58,13 @@ in backticks.
 ## Fail-closed behavior
 
 For a non-English prompt, translation must succeed. If anything goes wrong —
-every configured backend fails (API or network error, HTTP error, malformed or
-empty response, refused model call, missing credentials for the Claude model,
-a translation that lost protected code or a path), or the hook itself throws or
-times out — the hook drops the prompt instead of sending it:
+the model call fails or is refused, the response is empty, the translation lost
+protected code or a path, or the hook itself throws or times out — the hook
+drops the prompt instead of sending it:
 
 ```
 prompt-translator: translation failed, prompt not sent. <short reason>
 ```
-
-When both backends were tried, the reason names both, e.g.
-`MegaSeek: HTTP 503; Claude: model did not answer: api-error (HTTP 500, ...)`.
 
 Your original text stays in the prompt input so you can fix the problem and
 submit again. English prompts are never dropped: they need no translation.
@@ -103,21 +76,9 @@ original through.
 ## Requirements
 
 - **Claude Code v2.1.287 or later** (mods were introduced in 2.1.287, and the
-  default Claude backend uses the `$.model.complete` mods API). Mods must be
-  enabled for your session.
-- Optional: a MegaSeek API key in `~/.config/megaseek/env`:
-
-```bash
-# ~/.config/megaseek/env
-MEGASEEK_API_KEY=your-key-here
-```
-
-The file is a simple `KEY=VALUE` file; `export KEY=VALUE` and quoted values are
-also accepted. If the file or key is missing or unreadable, MegaSeek is
-skipped and Claude is used (unless the backend is `megaseek`). The key is read at prompt time with the mods API
-(`$.env.get` for `HOME`, `$.fs.read` for the file) and is only sent to MegaSeek
-in the `Authorization: Bearer` header. It is never logged and never appears in
-the drop reason.
+  translation uses the `$.model.complete` mods API). Mods must be enabled for
+  your session.
+- No API key and no configuration.
 
 ## How it works
 
@@ -138,19 +99,11 @@ tests/translate.test.js          Unit tests with a fake mods API (node --test)
     whitespace) was already translated. The cache is in memory only, holds the
     100 most recent translations, and never stores failures;
   - masks code, URLs, and paths;
-  - reads `PROMPT_TRANSLATOR_BACKEND`;
-  - unless the backend is `claude`, reads the optional key from
-    `~/.config/megaseek/env`, and if present calls
-    `POST https://api.megaseek.dev/v1/chat/completions` with body
-    `{ model: "deepseek-v4.1-flash", messages: [system, user] }`, a browser
-    `User-Agent` (the API sits behind Cloudflare, which rejects non-browser
-    agents), and `Authorization: Bearer <key>`;
-  - otherwise, or if MegaSeek fails, and unless the backend is `megaseek`, calls
-    `$.model.complete` with the `haiku` model, `thinking: false`,
-    `maxTokens: 8192`, a 30 s timeout, and the same system prompt;
+  - calls `$.model.complete` with the `haiku` model, `thinking: false`,
+    `maxTokens: 8192`, a 30 s timeout, and the translation system prompt;
   - restores the masked text, then passes the trimmed translation on with
-    `next({ ...e, text })`, or drops the prompt with every backend's short error
-    when none produced a translation.
+    `next({ ...e, text })`, or drops the prompt with a short error when
+    there is no translation.
 
   The system prompt asks for a faithful English translation that keeps
   grammatical person and voice ("you" stays "you"), imperative mood, markdown
@@ -214,14 +167,11 @@ The tests use a fake mods API (`$.http.fetch`, `$.fs.read`, `$.env.get`,
   selection (environment, file, precedence, invalid values);
 - passthrough: English, mostly-ASCII with an accent, slash commands, very short
   prompts (asserting no backend is called);
-- default Claude backend: Chinese rewritten to English (asserting the original
-  is gone), trimmed output, and fail-closed drops when Claude refuses the call,
-  does not answer, or answers empty;
-- optional MegaSeek backend: used when a key is configured (Claude not called),
-  trimmed output, and fallback to Claude on HTTP, network, empty, and malformed
-  responses or a missing/unreadable key;
-- both backends failing: prompt dropped with both reasons named and the key
-  never leaked;
+- Claude backend, with no key configured: Chinese rewritten to English
+  (asserting the original is gone), trimmed output, and fail-closed drops when
+  Claude refuses the call, does not answer, or answers empty;
+- the optional backend: used only when configured, fallback to Claude, and
+  fail-closed drops that never leak the key;
 - helper functions (`parseEnvValue`, `extractTranslation`, `readModelResult`) and
   the `.catch` handler.
 

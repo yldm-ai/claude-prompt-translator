@@ -639,12 +639,15 @@ test('backend megaseek never falls back to Claude', async () => {
   assert.equal(calls.complete.length, 0)
 })
 
-test('backend megaseek without a key drops the prompt and says why', async () => {
-  const { $, calls } = fakeApi({ backendEnv: 'megaseek' })
-  const { result, nextCalls } = await run($, { text: CHINESE })
-  assert.equal(nextCalls.length, 0)
-  assert.match(result.drop, /MegaSeek: no MEGASEEK_API_KEY/)
-  assert.equal(calls.complete.length, 0)
+test('no backend setting needs a key: Claude translates without one', async () => {
+  for (const backendEnv of [undefined, 'auto', 'claude', 'megaseek', 'invalid']) {
+    cache.clear()
+    const { $, calls } = fakeApi({ backendEnv, claudeText: ENGLISH })
+    const { nextCalls } = await run($, { text: CHINESE })
+    assert.equal(nextCalls[0]?.text, ENGLISH, `backend ${backendEnv}`)
+    assert.equal(calls.complete.length, 1)
+    assert.equal(calls.fetch.length, 0)
+  }
 })
 
 test('the config file sets the backend and the environment overrides it', async () => {
